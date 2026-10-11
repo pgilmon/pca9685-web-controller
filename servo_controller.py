@@ -23,9 +23,10 @@ MOTOR_CHANNELS = {3, 4, 5, 6}
 servos = {i: servo.Servo(pca.channels[i]) for i in range(16) if i not in MOTOR_CHANNELS}
 
 # Inicializamos los 2 motores DC en los canales 3-6
+# Intercambiamos los canales de cada motor (4, 3) y (6, 5) para invertir la dirección (adelante <-> atrás)
 motors = {
-    0: motor.DCMotor(pca.channels[3], pca.channels[4]),
-    1: motor.DCMotor(pca.channels[5], pca.channels[6]),
+    0: motor.DCMotor(pca.channels[4], pca.channels[3]),  # Motor 0: Izquierdo (Left)
+    1: motor.DCMotor(pca.channels[6], pca.channels[5]),  # Motor 1: Derecho (Right)
 }
 
 # Nos aseguramos de que los motores arranquen apagados (sin tensión)
@@ -41,8 +42,8 @@ DEFAULT_CONFIG = {"min_angle": 80, "max_angle": 100, "inverted": False}
 
 # Configuración de los motores DC
 MOTOR_CONFIG = {
-    0: {"channels": (3, 4), "inverted": False, "name": "Motor 0 (Canales 3-4)"},
-    1: {"channels": (5, 6), "inverted": False, "name": "Motor 1 (Canales 5-6)"},
+    0: {"channels": (4, 3), "inverted": False, "name": "Motor 0 (Izquierdo / Left)"},
+    1: {"channels": (6, 5), "inverted": False, "name": "Motor 1 (Derecho / Right)"},
 }
 
 # =========================================================
@@ -101,7 +102,8 @@ async def accionar_motor(id_motor, throttle_val, duration, websocket=None, msg_i
         if msg_id and websocket:
             await websocket.send_text(json.dumps({"msg_id": msg_id, "status": "done"}))
         elif websocket and duration:
-            await websocket.send_text(f"Motor {id_motor}: tiempo de ejecución finalizado (apagado).")
+            m_name = MOTOR_CONFIG.get(id_motor, {}).get("name", f"Motor {id_motor}")
+            await websocket.send_text(f"{m_name}: tiempo de ejecución finalizado (apagado).")
 
     except asyncio.CancelledError:
         m_obj.throttle = None
@@ -152,7 +154,7 @@ html = """
     </head>
     <body>
         <h1>Control de Servos y Motores DC</h1>
-        <p class="subtitle">Placa PCA9685 conectada por I2C &bull; Servos (0, 1) &bull; Motores DC (Canales 3-6)</p>
+        <p class="subtitle">Placa PCA9685 conectada por I2C &bull; Servos (0, 1) &bull; Motores DC (Izquierdo: 0, Derecho: 1)</p>
         
         <!-- SECCIÓN SERVOS -->
         <div class="card">
@@ -179,14 +181,14 @@ html = """
 
         <!-- SECCIÓN MOTORES DC -->
         <div class="card">
-            <h2>🏎️ Control de Motores DC (Canales 3 a 6)</h2>
+            <h2>🏎️ Control de Motores DC (Izquierdo: 0, Derecho: 1)</h2>
             <form onsubmit="enviarComandoMotor(event)">
                 <div class="row">
                     <label>Motor:</label>
                     <select id="motorSelect">
-                        <option value="0">Motor 0 (Canales 3 y 4)</option>
-                        <option value="1">Motor 1 (Canales 5 y 6)</option>
-                        <option value="all">Ambos motores (0 y 1)</option>
+                        <option value="0">Motor 0 (Izquierdo / Left)</option>
+                        <option value="1">Motor 1 (Derecho / Right)</option>
+                        <option value="all">Ambos motores (Izquierdo y Derecho)</option>
                     </select>
                 </div>
                 <div class="row">
@@ -343,11 +345,17 @@ async def websocket_endpoint(websocket: WebSocket):
             elif "motor" in comando or comando.get("type") == "motor" or ("throttle" in comando and "angle" not in comando):
                 id_motor_raw = comando.get("motor", comando.get("motor_id", comando.get("id", 0)))
 
-                if id_motor_raw in ("all", "ambos", -1):
+                if str(id_motor_raw).strip().lower() in ("all", "ambos", "both", "-1"):
                     ids_a_controlar = list(motors.keys())
                 else:
-                    if isinstance(id_motor_raw, str) and id_motor_raw.isdigit():
-                        id_motor_raw = int(id_motor_raw)
+                    if isinstance(id_motor_raw, str):
+                        id_str = id_motor_raw.strip().lower()
+                        if id_str in ("0", "left", "izq", "izquierdo"):
+                            id_motor_raw = 0
+                        elif id_str in ("1", "right", "der", "derecho"):
+                            id_motor_raw = 1
+                        elif id_str.isdigit():
+                            id_motor_raw = int(id_str)
 
                     if id_motor_raw in (0, 1):
                         ids_a_controlar = [id_motor_raw]
@@ -356,7 +364,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     elif id_motor_raw in (5, 6):  # referencia por canales
                         ids_a_controlar = [1]
                     else:
-                        raise ValueError(f"ID del motor inválido ({id_motor_raw}). Opciones: 0 (canales 3-4), 1 (canales 5-6), o 'all'.")
+                        raise ValueError(f"ID del motor inválido ({id_motor_raw}). Opciones: 0 ('left'/'izquierdo'), 1 ('right'/'derecho'), o 'all'.")
 
                 action = str(comando.get("action", "")).lower()
                 direction = str(comando.get("direction", "")).lower()
@@ -422,7 +430,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     if msg_id:
                         await websocket.send_text(json.dumps({"msg_id": msg_id, "status": "done"}))
                     else:
-                        m_nombres = ", ".join(f"Motor {i}" for i in ids_a_controlar)
+                        m_nombres = ", ".join(MOTOR_CONFIG.get(i, {}).get("name", f"Motor {i}") for i in ids_a_controlar)
                         th_desc = "apagado (coast)" if throttle is None else ("frenado" if throttle == 0 else f"{throttle*100:.0f}%")
                         await websocket.send_text(f"{m_nombres}: {th_desc}")
 
@@ -475,14 +483,35 @@ async def websocket_endpoint(websocket: WebSocket):
 # =========================================================
 @app.post("/api/motor")
 async def api_motor(comando: dict):
-    id_motor = comando.get("motor", 0)
+    id_motor_raw = comando.get("motor", 0)
+    if isinstance(id_motor_raw, str):
+        id_str = id_motor_raw.strip().lower()
+        if id_str in ("0", "left", "izq", "izquierdo"):
+            id_motor = 0
+        elif id_str in ("1", "right", "der", "derecho"):
+            id_motor = 1
+        elif id_str.isdigit():
+            id_motor = int(id_str)
+        else:
+            id_motor = id_motor_raw
+    else:
+        id_motor = id_motor_raw
+
     if id_motor not in motors:
-        return {"error": f"ID motor inválido: {id_motor}"}
+        return {"error": f"ID motor inválido: {id_motor}. Opciones: 0 ('left'), 1 ('right')"}
     throttle = comando.get("throttle")
     if throttle is not None:
         throttle = max(-1.0, min(1.0, float(throttle)))
+        cfg = MOTOR_CONFIG.get(id_motor, {})
+        if cfg.get("inverted", False):
+            throttle = -throttle
     motors[id_motor].throttle = throttle
-    return {"status": "ok", "motor": id_motor, "throttle": throttle}
+    return {
+        "status": "ok",
+        "motor": id_motor,
+        "name": MOTOR_CONFIG[id_motor]["name"],
+        "throttle": throttle,
+    }
 
 @app.post("/api/servo")
 async def api_servo(comando: dict):
@@ -499,6 +528,7 @@ async def api_status():
     return {
         "servos": {i: posicion_actual.get(i) for i in servos.keys()},
         "motors": {i: motors[i].throttle for i in motors.keys()},
+        "motor_names": {i: MOTOR_CONFIG[i]["name"] for i in motors.keys()},
     }
 
 @app.on_event("shutdown")
