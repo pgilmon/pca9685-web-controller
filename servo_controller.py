@@ -401,13 +401,15 @@ async def websocket_endpoint(websocket: WebSocket):
                     if duration <= 0:
                         duration = None
 
-                for m_id in ids_a_controlar:
+                for idx, m_id in enumerate(ids_a_controlar):
                     if m_id in tareas_activas_motores and not tareas_activas_motores[m_id].done():
                         tareas_activas_motores[m_id].cancel()
 
+                    m_msg_id = msg_id if idx == len(ids_a_controlar) - 1 else None
+
                     if duration:
                         tareas_activas_motores[m_id] = asyncio.create_task(
-                            accionar_motor(m_id, throttle, duration, websocket, msg_id)
+                            accionar_motor(m_id, throttle, duration, websocket, m_msg_id)
                         )
                     else:
                         cfg = MOTOR_CONFIG.get(m_id, {})
