@@ -17,7 +17,7 @@ The server connects to the PCA9685 over I2C (`board.I2C()`) at **50 Hz**.
 | :--- | :--- | :--- |
 | `0` | Brazo derecho (Servo 0) | `min_angle: 50°`, `max_angle: 170°`, `inverted: False` |
 | `1` | Brazo izquierdo (Servo 1) | `min_angle: 10°`, `max_angle: 120°`, `inverted: True` |
-| `2` | Cabeza (Servo 2) | `min_angle: 0°`, `max_angle: 180°`, `inverted: False` |
+| `2` | Cabeza (Servo 2) | `min_angle: 30°`, `max_angle: 150°`, `inverted: False` |
 | `7–15` | Additional Servos | `min_angle: 80°`, `max_angle: 100°`, `inverted: False` |
 | `4` (+), `3` (−) | Motor 0 (Left / Izquierdo) | DC motor via `adafruit_motor.motor.DCMotor` |
 | `6` (+), `5` (−) | Motor 1 (Right / Derecho) | DC motor via `adafruit_motor.motor.DCMotor` |

@@ -37,7 +37,7 @@ for m in motors.values():
 SERVO_CONFIG = {
     0: {"min_angle": 50, "max_angle": 170, "inverted": False, "name": "Brazo derecho"},
     1: {"min_angle": 10,  "max_angle": 120, "inverted": True,  "name": "Brazo izquierdo"},
-    2: {"min_angle": 0,   "max_angle": 180, "inverted": False, "name": "Cabeza"},
+    2: {"min_angle": 30,  "max_angle": 150, "inverted": False, "name": "Cabeza"},
 }
 DEFAULT_CONFIG = {"min_angle": 80, "max_angle": 100, "inverted": False}
 
