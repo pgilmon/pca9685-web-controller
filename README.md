@@ -15,9 +15,10 @@ The server connects to the PCA9685 over I2C (`board.I2C()`) at **50 Hz**.
 
 | PCA9685 Channel(s) | Device | Default Configuration |
 | :--- | :--- | :--- |
-| `0` | Servo 0 | `min_angle: 50°`, `max_angle: 170°`, `inverted: False` |
-| `1` | Servo 1 | `min_angle: 10°`, `max_angle: 120°`, `inverted: True` |
-| `2`, `7–15` | Additional Servos | `min_angle: 80°`, `max_angle: 100°`, `inverted: False` |
+| `0` | Brazo derecho (Servo 0) | `min_angle: 50°`, `max_angle: 170°`, `inverted: False` |
+| `1` | Brazo izquierdo (Servo 1) | `min_angle: 10°`, `max_angle: 120°`, `inverted: True` |
+| `2` | Cabeza (Servo 2) | `min_angle: 0°`, `max_angle: 180°`, `inverted: False` |
+| `7–15` | Additional Servos | `min_angle: 80°`, `max_angle: 100°`, `inverted: False` |
 | `4` (+), `3` (−) | Motor 0 (Left / Izquierdo) | DC motor via `adafruit_motor.motor.DCMotor` |
 | `6` (+), `5` (−) | Motor 1 (Right / Derecho) | DC motor via `adafruit_motor.motor.DCMotor` |
 
@@ -73,7 +74,7 @@ http://<host-ip>:8000/
 ```
 
 The web UI provides:
-- **Servo Control**: select Servo 0 or 1, target angle (`0–180°`), and movement speed (`1–100%`).
+- **Servo Control**: select Brazo derecho (`0`), Brazo izquierdo (`1`), or Cabeza (`2`), target angle (`0–180°`), and movement speed (`1–100%`).
 - **DC Motor Control**: select Left (`0`), Right (`1`), or Both (`all`), speed slider (`-100%` to `100%`), optional duration in seconds, and quick buttons for Forward, Reverse, Stop (Coast), and Brake.
 - **WebSocket Log**: real-time view of server responses and connection status.
 
@@ -151,6 +152,11 @@ Example response:
 ```json
 {
   "servos": {"0": 90, "1": 90, "2": 90},
+  "servo_names": {
+    "0": "Brazo derecho",
+    "1": "Brazo izquierdo",
+    "2": "Cabeza"
+  },
   "motors": {"0": null, "1": null},
   "motor_names": {
     "0": "Motor 0 (Izquierdo / Left)",

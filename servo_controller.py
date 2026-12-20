@@ -35,8 +35,9 @@ for m in motors.values():
 
 # Configuración física de los servos
 SERVO_CONFIG = {
-    0: {"min_angle": 50, "max_angle": 170, "inverted": False},
-    1: {"min_angle": 10,  "max_angle": 120, "inverted": True},
+    0: {"min_angle": 50, "max_angle": 170, "inverted": False, "name": "Brazo derecho"},
+    1: {"min_angle": 10,  "max_angle": 120, "inverted": True,  "name": "Brazo izquierdo"},
+    2: {"min_angle": 0,   "max_angle": 180, "inverted": False, "name": "Cabeza"},
 }
 DEFAULT_CONFIG = {"min_angle": 80, "max_angle": 100, "inverted": False}
 
@@ -154,17 +155,18 @@ html = """
     </head>
     <body>
         <h1>Control de Servos y Motores DC</h1>
-        <p class="subtitle">Placa PCA9685 conectada por I2C &bull; Servos (0, 1) &bull; Motores DC (Izquierdo: 0, Derecho: 1)</p>
+        <p class="subtitle">Placa PCA9685 conectada por I2C &bull; Servos (Brazo derecho: 0, Brazo izquierdo: 1, Cabeza: 2) &bull; Motores DC (Izquierdo: 0, Derecho: 1)</p>
         
         <!-- SECCIÓN SERVOS -->
         <div class="card">
-            <h2>🦾 Control de Servos (Canales 0 y 1)</h2>
+            <h2>🦾 Control de Servos (Canales 0, 1 y 2)</h2>
             <form onsubmit="enviarComandoServo(event)">
                 <div class="row">
-                    <label>ID del Servo:</label>
+                    <label>Servo:</label>
                     <select id="servoId">
-                        <option value="0">Servo 0 (Canal 0)</option>
-                        <option value="1">Servo 1 (Canal 1)</option>
+                        <option value="0">Brazo derecho (Canal 0)</option>
+                        <option value="1">Brazo izquierdo (Canal 1)</option>
+                        <option value="2">Cabeza (Canal 2)</option>
                     </select>
                 </div>
                 <div class="row">
@@ -470,7 +472,8 @@ async def websocket_endpoint(websocket: WebSocket):
                     mover_suavemente(id_servo, angulo_real, delay_calculado, websocket, msg_id)
                 )
                 if not msg_id:
-                    await websocket.send_text(f"Servo {id_servo}: moviendo a {angulo_real}º")
+                    s_nombre = config.get("name", f"Servo {id_servo}")
+                    await websocket.send_text(f"{s_nombre} (Canal {id_servo}): moviendo a {angulo_real}º")
 
             else:
                 raise ValueError("Comando no reconocido. Debe especificar 'servo' o 'motor'.")
@@ -521,12 +524,18 @@ async def api_servo(comando: dict):
     angle = int(comando.get("angle", 90))
     servos[id_servo].angle = angle
     posicion_actual[id_servo] = angle
-    return {"status": "ok", "servo": id_servo, "angle": angle}
+    return {
+        "status": "ok",
+        "servo": id_servo,
+        "name": SERVO_CONFIG.get(id_servo, {}).get("name", f"Servo {id_servo}"),
+        "angle": angle,
+    }
 
 @app.get("/api/status")
 async def api_status():
     return {
         "servos": {i: posicion_actual.get(i) for i in servos.keys()},
+        "servo_names": {i: SERVO_CONFIG[i]["name"] for i in SERVO_CONFIG.keys()},
         "motors": {i: motors[i].throttle for i in motors.keys()},
         "motor_names": {i: MOTOR_CONFIG[i]["name"] for i in motors.keys()},
     }
