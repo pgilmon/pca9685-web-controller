@@ -50,8 +50,17 @@ MOTOR_CONFIG = {
 # =========================================================
 # CONTROL DE MOVIMIENTO SUAVE (SERVOS)
 # =========================================================
-# Asumimos que al arrancar, los servos están físicamente a 90º
-posicion_actual = {i: 90 for i in servos.keys()} 
+def mapear_angulo(id_servo: int, angulo_solicitado: float) -> int:
+    """Mapea linealmente un ángulo de entrada (0-180º) al rango físico [min_angle, max_angle] del servo."""
+    config = SERVO_CONFIG.get(id_servo, DEFAULT_CONFIG)
+    min_a = config["min_angle"]
+    max_a = config["max_angle"]
+    angulo_efectivo = (180 - angulo_solicitado) if config["inverted"] else angulo_solicitado
+    angulo_mapeado = min_a + (angulo_efectivo / 180.0) * (max_a - min_a)
+    return round(max(min_a, min(max_a, angulo_mapeado)))
+
+# Asumimos que al arrancar, los servos están en el punto medio (entrada lógica 90º)
+posicion_actual = {i: mapear_angulo(i, 90) for i in servos.keys()} 
 tareas_activas = {} # Guarda los movimientos en curso de servos para poder cancelarlos
 
 async def mover_suavemente(id_servo, angulo_destino, delay, websocket, msg_id):
@@ -462,8 +471,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 delay_calculado = 0.05 * ((100 - velocidad) / 100.0)
                 config = SERVO_CONFIG.get(id_servo, DEFAULT_CONFIG)
                 
-                angulo_real = 180 - angulo_solicitado if config["inverted"] else angulo_solicitado
-                angulo_real = max(config["min_angle"], min(config["max_angle"], angulo_real))
+                angulo_real = mapear_angulo(id_servo, angulo_solicitado)
 
                 if id_servo in tareas_activas and not tareas_activas[id_servo].done():
                     tareas_activas[id_servo].cancel()
@@ -473,7 +481,9 @@ async def websocket_endpoint(websocket: WebSocket):
                 )
                 if not msg_id:
                     s_nombre = config.get("name", f"Servo {id_servo}")
-                    await websocket.send_text(f"{s_nombre} (Canal {id_servo}): moviendo a {angulo_real}º")
+                    await websocket.send_text(
+                        f"{s_nombre} (Canal {id_servo}): moviendo a {angulo_solicitado}º (real: {angulo_real}º)"
+                    )
 
             else:
                 raise ValueError("Comando no reconocido. Debe especificar 'servo' o 'motor'.")
@@ -521,14 +531,18 @@ async def api_servo(comando: dict):
     id_servo = comando.get("servo", 0)
     if id_servo not in servos:
         return {"error": f"ID servo inválido: {id_servo}"}
-    angle = int(comando.get("angle", 90))
-    servos[id_servo].angle = angle
-    posicion_actual[id_servo] = angle
+    requested_angle = int(comando.get("angle", 90))
+    if requested_angle < 0 or requested_angle > 180:
+        return {"error": "Ángulo fuera de límites (0-180)."}
+    physical_angle = mapear_angulo(id_servo, requested_angle)
+    servos[id_servo].angle = physical_angle
+    posicion_actual[id_servo] = physical_angle
     return {
         "status": "ok",
         "servo": id_servo,
         "name": SERVO_CONFIG.get(id_servo, {}).get("name", f"Servo {id_servo}"),
-        "angle": angle,
+        "requested_angle": requested_angle,
+        "angle": physical_angle,
     }
 
 @app.get("/api/status")

@@ -23,7 +23,8 @@ The server connects to the PCA9685 over I2C (`board.I2C()`) at **50 Hz**.
 | `6` (+), `5` (−) | Motor 1 (Right / Derecho) | DC motor via `adafruit_motor.motor.DCMotor` |
 
 - Channels `3–6` are reserved for DC motors (`MOTOR_CHANNELS = {3, 4, 5, 6}`) and cannot be addressed as servos.
-- All servos are assumed to start at `90°` on server boot.
+- Input angles (`0–180°`) are linearly mapped to each servo's physical `[min_angle, max_angle]` range (with inversion applied when `inverted: True`). For example, for a servo with `min_angle: 40` and `max_angle: 70`, input `0` maps to `40°`, `90` maps to `55°`, and `180` maps to `70°`.
+- All servos are assumed to start at their midpoint (logical `90°`) on server boot.
 - All DC motors start powered off (`throttle = None`) and are automatically stopped on server shutdown.
 
 ---
@@ -98,7 +99,7 @@ Connect to `ws://<host-ip>:8000/ws` and send JSON messages.
 | Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
 | `servo` | `int` | Yes | Servo channel (`0–2`, `7–15`). Channels `3–6` are rejected. |
-| `angle` | `int` | Yes | Target angle in degrees (`0–180`). Inverted and clamped according to `SERVO_CONFIG`. |
+| `angle` | `int` | Yes | Logical target angle (`0–180`). Inverted if `inverted: True`, then linearly mapped to `[min_angle, max_angle]` from `SERVO_CONFIG`. |
 | `speed` | `int` | No | Movement speed `1–100` (default `100`). Controls the per-degree delay: `0.05 * ((100 - speed) / 100)` seconds. |
 | `msg_id` | `string` | No | Optional correlation ID (e.g., for Scratch). When set, the server replies with `{"msg_id": "...", "status": "done"}` or `{"msg_id": "...", "status": "cancelled"}` if superseded by a new command. |
 
@@ -167,7 +168,7 @@ Example response:
 
 ### `POST /api/servo`
 
-Sets a servo angle immediately (bypasses smooth motion and `SERVO_CONFIG` inversion/clamping).
+Sets a servo angle immediately (bypasses smooth motion, while applying the same `0–180°` → `[min_angle, max_angle]` mapping and inversion from `SERVO_CONFIG`).
 
 ```bash
 curl -X POST http://localhost:8000/api/servo \
