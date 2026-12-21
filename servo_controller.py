@@ -116,7 +116,8 @@ async def accionar_motor(id_motor, throttle_val, duration, websocket=None, msg_i
             await websocket.send_text(f"{m_name}: tiempo de ejecución finalizado (apagado).")
 
     except asyncio.CancelledError:
-        m_obj.throttle = None
+        if tareas_activas_motores.get(id_motor) is asyncio.current_task():
+            m_obj.throttle = None
         if msg_id and websocket:
             await websocket.send_text(json.dumps({"msg_id": msg_id, "status": "cancelled"}))
         raise
@@ -421,8 +422,9 @@ async def websocket_endpoint(websocket: WebSocket):
                         duration = None
 
                 for idx, m_id in enumerate(ids_a_controlar):
-                    if m_id in tareas_activas_motores and not tareas_activas_motores[m_id].done():
-                        tareas_activas_motores[m_id].cancel()
+                    old_task = tareas_activas_motores.pop(m_id, None)
+                    if old_task is not None and not old_task.done():
+                        old_task.cancel()
 
                     m_msg_id = msg_id if idx == len(ids_a_controlar) - 1 else None
 
