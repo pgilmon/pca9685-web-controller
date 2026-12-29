@@ -59,10 +59,14 @@ MIN_ANGULAR_VELOCITY_DEG_S = 5.0
 MAX_CONFIG_VELOCITY_DEG_S = 360.0
 MIN_CONFIG_ACCEL_DEG_S2 = 10.0
 MAX_CONFIG_ACCEL_DEG_S2 = 2000.0
+MOTOR_UPDATE_DT = 0.02  # 50 Hz para rampas suaves de motores DC
+MIN_CONFIG_MOTOR_ACCEL_PCT_S = 10.0
+MAX_CONFIG_MOTOR_ACCEL_PCT_S = 2000.0
 
 DEFAULT_SERVO_MOTION_CONFIG = {
-    "max_angular_velocity_deg_s": 90.0,   # Límite de velocidad angular (°/s)
-    "max_angular_accel_deg_s2": 180.0,    # Límite de aceleración/deceleración angular (°/s²)
+    "max_angular_velocity_deg_s": 90.0,   # Límite de velocidad angular de servos (°/s)
+    "max_angular_accel_deg_s2": 160.0,    # Límite de aceleración/deceleración de servos (°/s²)
+    "max_motor_accel_pct_s": 150.0,       # Límite de aceleración/deceleración de motores DC (%/s)
 }
 
 
@@ -75,6 +79,8 @@ def cargar_config_movimiento() -> dict:
                 cfg["max_angular_velocity_deg_s"] = float(loaded["max_angular_velocity_deg_s"])
             if "max_angular_accel_deg_s2" in loaded:
                 cfg["max_angular_accel_deg_s2"] = float(loaded["max_angular_accel_deg_s2"])
+            if "max_motor_accel_pct_s" in loaded:
+                cfg["max_motor_accel_pct_s"] = float(loaded["max_motor_accel_pct_s"])
         except Exception:
             pass
     cfg["max_angular_velocity_deg_s"] = max(
@@ -84,6 +90,10 @@ def cargar_config_movimiento() -> dict:
     cfg["max_angular_accel_deg_s2"] = max(
         MIN_CONFIG_ACCEL_DEG_S2,
         min(MAX_CONFIG_ACCEL_DEG_S2, cfg["max_angular_accel_deg_s2"]),
+    )
+    cfg["max_motor_accel_pct_s"] = max(
+        MIN_CONFIG_MOTOR_ACCEL_PCT_S,
+        min(MAX_CONFIG_MOTOR_ACCEL_PCT_S, cfg["max_motor_accel_pct_s"]),
     )
     return cfg
 
@@ -101,6 +111,7 @@ SERVO_MOTION_CONFIG = cargar_config_movimiento()
 def actualizar_config_movimiento(
     max_velocity: float | None = None,
     max_accel: float | None = None,
+    max_motor_accel: float | None = None,
 ) -> dict:
     if max_velocity is not None:
         v = float(max_velocity)
@@ -115,6 +126,13 @@ def actualizar_config_movimiento(
             raise ValueError("max_angular_accel_deg_s2 debe ser un número positivo.")
         SERVO_MOTION_CONFIG["max_angular_accel_deg_s2"] = round(
             max(MIN_CONFIG_ACCEL_DEG_S2, min(MAX_CONFIG_ACCEL_DEG_S2, a)), 2
+        )
+    if max_motor_accel is not None:
+        ma = float(max_motor_accel)
+        if not math.isfinite(ma) or ma <= 0:
+            raise ValueError("max_motor_accel_pct_s debe ser un número positivo.")
+        SERVO_MOTION_CONFIG["max_motor_accel_pct_s"] = round(
+            max(MIN_CONFIG_MOTOR_ACCEL_PCT_S, min(MAX_CONFIG_MOTOR_ACCEL_PCT_S, ma)), 2
         )
     guardar_config_movimiento(SERVO_MOTION_CONFIG)
     return dict(SERVO_MOTION_CONFIG)
@@ -250,22 +268,72 @@ def lanzar_movimiento_servo(
     return task
 
 # =========================================================
-# CONTROL DE MOTORES DC
+# CONTROL DE MOTORES DC (CON LÍMITE DE ACELERACIÓN)
 # =========================================================
-tareas_activas_motores = {} # Guarda las tareas temporizadas de motores en curso
+tareas_activas_motores = {}  # Guarda las tareas de rampa/temporizadas de motores en curso
+throttle_actual: dict[int, float] = {i: 0.0 for i in motors.keys()}
 
-async def accionar_motor(id_motor, throttle_val, duration, websocket=None, msg_id=None):
+
+def _aplicar_throttle_hardware(id_motor: int, throttle_val: float | None) -> None:
     m_obj = motors[id_motor]
     cfg = MOTOR_CONFIG.get(id_motor, {})
-    try:
-        th = throttle_val
-        if th is not None and cfg.get("inverted", False):
-            th = -th
-        m_obj.throttle = th
+    if throttle_val is None:
+        m_obj.throttle = None
+        throttle_actual[id_motor] = 0.0
+        return
+    clamped = max(-1.0, min(1.0, float(throttle_val)))
+    throttle_actual[id_motor] = clamped
+    hw_th = -clamped if cfg.get("inverted", False) else clamped
+    m_obj.throttle = hw_th
 
-        if duration and duration > 0:
-            await asyncio.sleep(duration)
-            m_obj.throttle = None  # Apagar motor al finalizar la duración
+
+async def _rampar_motor_hacia(id_motor: int, target_throttle: float) -> None:
+    """Acerca throttle_actual[id_motor] a target_throttle respetando max_motor_accel_pct_s."""
+    target = max(-1.0, min(1.0, float(target_throttle)))
+    if abs(throttle_actual[id_motor] - target) <= 1e-4:
+        _aplicar_throttle_hardware(id_motor, target)
+        return
+
+    t_prev = time.monotonic()
+    while True:
+        await asyncio.sleep(MOTOR_UPDATE_DT)
+        now = time.monotonic()
+        dt = max(0.005, min(0.05, now - t_prev))
+        t_prev = now
+
+        accel_per_s = float(SERVO_MOTION_CONFIG["max_motor_accel_pct_s"]) / 100.0
+        max_delta = accel_per_s * dt
+        cur = throttle_actual[id_motor]
+        diff = target - cur
+        if abs(diff) <= max_delta:
+            _aplicar_throttle_hardware(id_motor, target)
+            return
+        next_th = cur + (max_delta if diff > 0 else -max_delta)
+        _aplicar_throttle_hardware(id_motor, next_th)
+
+
+async def accionar_motor(
+    id_motor: int,
+    throttle_val: float | None,
+    duration: float | None,
+    websocket: WebSocket | None = None,
+    msg_id: str | None = None,
+) -> None:
+    try:
+        t_start = time.monotonic()
+        if throttle_val is None:
+            # Parada suave (coast): rampa gradual hasta 0 y luego corta alimentación
+            await _rampar_motor_hacia(id_motor, 0.0)
+            _aplicar_throttle_hardware(id_motor, None)
+        else:
+            await _rampar_motor_hacia(id_motor, throttle_val)
+            if duration and duration > 0:
+                remaining = duration - (time.monotonic() - t_start)
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
+                # Rampa suave de frenado hasta 0 al finalizar la duración
+                await _rampar_motor_hacia(id_motor, 0.0)
+                _aplicar_throttle_hardware(id_motor, None)
 
         if msg_id and websocket:
             await websocket.send_text(json.dumps({"msg_id": msg_id, "status": "done"}))
@@ -275,16 +343,43 @@ async def accionar_motor(id_motor, throttle_val, duration, websocket=None, msg_i
 
     except asyncio.CancelledError:
         if tareas_activas_motores.get(id_motor) is asyncio.current_task():
-            m_obj.throttle = None
+            _aplicar_throttle_hardware(id_motor, None)
         if msg_id and websocket:
             await websocket.send_text(json.dumps({"msg_id": msg_id, "status": "cancelled"}))
         raise
 
+
+def lanzar_movimiento_motor(
+    id_motor: int,
+    throttle_val: float | None,
+    duration: float | None = None,
+    websocket: WebSocket | None = None,
+    msg_id: str | None = None,
+    *,
+    brake_immediate: bool = False,
+) -> asyncio.Task | None:
+    old_task = tareas_activas_motores.pop(id_motor, None)
+    if old_task is not None and not old_task.done():
+        old_task.cancel()
+
+    if brake_immediate:
+        # El freno de emergencia (<30 cm / botón BRAKE) siempre actúa de forma inmediata
+        _aplicar_throttle_hardware(id_motor, 0.0)
+        return None
+
+    task = asyncio.create_task(
+        accionar_motor(id_motor, throttle_val, duration, websocket, msg_id)
+    )
+    tareas_activas_motores[id_motor] = task
+    return task
+
+
 def parar_todos_los_motores():
-    for m_id, m in motors.items():
-        if m_id in tareas_activas_motores and not tareas_activas_motores[m_id].done():
-            tareas_activas_motores[m_id].cancel()
-        m.throttle = None
+    for m_id in list(motors.keys()):
+        old_task = tareas_activas_motores.pop(m_id, None)
+        if old_task is not None and not old_task.done():
+            old_task.cancel()
+        _aplicar_throttle_hardware(m_id, None)
 
 # =========================================================
 # INTERFAZ WEB
@@ -352,25 +447,31 @@ html = """
             </form>
         </div>
 
-        <!-- SECCIÓN PARÁMETROS DE SUAVIDAD DE SERVOS -->
+        <!-- SECCIÓN PARÁMETROS DE SUAVIDAD DE SERVOS Y MOTORES -->
         <div class="card">
-            <h2>⚙️ Parámetros de Movimiento Suave (Servos)</h2>
+            <h2>⚙️ Parámetros de Movimiento Suave (Servos y Motores)</h2>
             <form onsubmit="guardarParametrosMovimiento(event)">
                 <div class="row">
-                    <label>Velocidad máx. (º/s):</label>
+                    <label>Velocidad máx. servos (º/s):</label>
                     <input type="range" id="maxVelSlider" min="10" max="240" step="5" value="90" oninput="syncMotionInput('maxVel', this.value)"/>
                     <input type="number" id="maxVelInput" min="5" max="360" step="5" value="90" oninput="syncMotionSlider('maxVel', this.value)"/>
                     <span class="badge">º/s</span>
                 </div>
                 <div class="row">
-                    <label>Aceleración máx. (º/s²):</label>
-                    <input type="range" id="maxAccelSlider" min="20" max="1000" step="10" value="180" oninput="syncMotionInput('maxAccel', this.value)"/>
-                    <input type="number" id="maxAccelInput" min="10" max="2000" step="10" value="180" oninput="syncMotionSlider('maxAccel', this.value)"/>
+                    <label>Aceleración máx. servos (º/s²):</label>
+                    <input type="range" id="maxAccelSlider" min="20" max="1000" step="10" value="160" oninput="syncMotionInput('maxAccel', this.value)"/>
+                    <input type="number" id="maxAccelInput" min="10" max="2000" step="10" value="160" oninput="syncMotionSlider('maxAccel', this.value)"/>
                     <span class="badge">º/s²</span>
+                </div>
+                <div class="row">
+                    <label>Aceleración máx. motores (%/s):</label>
+                    <input type="range" id="maxMotorAccelSlider" min="20" max="500" step="10" value="150" oninput="syncMotionInput('maxMotorAccel', this.value)"/>
+                    <input type="number" id="maxMotorAccelInput" min="10" max="2000" step="10" value="150" oninput="syncMotionSlider('maxMotorAccel', this.value)"/>
+                    <span class="badge">%/s</span>
                 </div>
                 <div class="btn-group">
                     <button type="submit" class="btn-primary">Aplicar y Guardar Límites</button>
-                    <button type="button" class="btn-action" onclick="restaurarParametrosMovimiento()">Restaurar (90 º/s, 180 º/s²)</button>
+                    <button type="button" class="btn-action" onclick="restaurarParametrosMovimiento()">Restaurar (90 º/s, 160 º/s², 150 %/s)</button>
                     <span id="motionConfigStatus" style="align-self:center; font-size:13px; color:#2e7d32; font-weight:600;"></span>
                 </div>
             </form>
@@ -486,6 +587,10 @@ html = """
                         document.getElementById("maxAccelSlider").value = cfg.max_angular_accel_deg_s2;
                         document.getElementById("maxAccelInput").value = cfg.max_angular_accel_deg_s2;
                     }
+                    if (cfg.max_motor_accel_pct_s !== undefined) {
+                        document.getElementById("maxMotorAccelSlider").value = cfg.max_motor_accel_pct_s;
+                        document.getElementById("maxMotorAccelInput").value = cfg.max_motor_accel_pct_s;
+                    }
                 } catch (e) {}
             }
 
@@ -493,6 +598,7 @@ html = """
                 if (event) event.preventDefault();
                 var maxVel = parseFloat(document.getElementById("maxVelInput").value);
                 var maxAccel = parseFloat(document.getElementById("maxAccelInput").value);
+                var maxMotorAccel = parseFloat(document.getElementById("maxMotorAccelInput").value);
                 var statusEl = document.getElementById("motionConfigStatus");
                 try {
                     const res = await fetch("/api/servo_motion_config", {
@@ -500,7 +606,8 @@ html = """
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({
                             max_angular_velocity_deg_s: maxVel,
-                            max_angular_accel_deg_s2: maxAccel
+                            max_angular_accel_deg_s2: maxAccel,
+                            max_motor_accel_pct_s: maxMotorAccel
                         })
                     });
                     const data = await res.json();
@@ -512,8 +619,13 @@ html = """
                         document.getElementById("maxVelInput").value = data.max_angular_velocity_deg_s;
                         document.getElementById("maxAccelSlider").value = data.max_angular_accel_deg_s2;
                         document.getElementById("maxAccelInput").value = data.max_angular_accel_deg_s2;
+                        document.getElementById("maxMotorAccelSlider").value = data.max_motor_accel_pct_s;
+                        document.getElementById("maxMotorAccelInput").value = data.max_motor_accel_pct_s;
                         statusEl.style.color = "#2e7d32";
-                        statusEl.textContent = "Guardado: " + data.max_angular_velocity_deg_s + " º/s, " + data.max_angular_accel_deg_s2 + " º/s²";
+                        statusEl.textContent =
+                            "Guardado: " + data.max_angular_velocity_deg_s + " º/s, " +
+                            data.max_angular_accel_deg_s2 + " º/s², motores " +
+                            data.max_motor_accel_pct_s + " %/s";
                     }
                 } catch (e) {
                     statusEl.style.color = "#c5221f";
@@ -524,8 +636,10 @@ html = """
             function restaurarParametrosMovimiento() {
                 document.getElementById("maxVelSlider").value = 90;
                 document.getElementById("maxVelInput").value = 90;
-                document.getElementById("maxAccelSlider").value = 180;
-                document.getElementById("maxAccelInput").value = 180;
+                document.getElementById("maxAccelSlider").value = 160;
+                document.getElementById("maxAccelInput").value = 160;
+                document.getElementById("maxMotorAccelSlider").value = 150;
+                document.getElementById("maxMotorAccelInput").value = 150;
                 guardarParametrosMovimiento();
             }
 
@@ -618,13 +732,14 @@ async def websocket_endpoint(websocket: WebSocket):
                 cfg = actualizar_config_movimiento(
                     max_velocity=comando.get("max_angular_velocity_deg_s"),
                     max_accel=comando.get("max_angular_accel_deg_s2"),
+                    max_motor_accel=comando.get("max_motor_accel_pct_s"),
                 )
                 if msg_id:
                     await websocket.send_text(json.dumps({"msg_id": msg_id, "status": "done", **cfg}))
                 else:
                     await websocket.send_text(
-                        f"Límites actualizados: {cfg['max_angular_velocity_deg_s']} º/s, "
-                        f"{cfg['max_angular_accel_deg_s2']} º/s²"
+                        f"Límites actualizados: servos {cfg['max_angular_velocity_deg_s']} º/s, "
+                        f"{cfg['max_angular_accel_deg_s2']} º/s²; motores {cfg['max_motor_accel_pct_s']} %/s"
                     )
 
             # ==========================================
@@ -697,30 +812,28 @@ async def websocket_endpoint(websocket: WebSocket):
                     if duration <= 0:
                         duration = None
 
+                is_brake = action in ("brake", "frenar") or direction in ("brake", "frenar")
                 for idx, m_id in enumerate(ids_a_controlar):
-                    old_task = tareas_activas_motores.pop(m_id, None)
-                    if old_task is not None and not old_task.done():
-                        old_task.cancel()
-
-                    m_msg_id = msg_id if idx == len(ids_a_controlar) - 1 else None
-
-                    if duration:
-                        tareas_activas_motores[m_id] = asyncio.create_task(
-                            accionar_motor(m_id, throttle, duration, websocket, m_msg_id)
-                        )
-                    else:
-                        cfg = MOTOR_CONFIG.get(m_id, {})
-                        th = throttle
-                        if th is not None and cfg.get("inverted", False):
-                            th = -th
-                        motors[m_id].throttle = th
+                    m_msg_id = (msg_id if (duration and idx == len(ids_a_controlar) - 1) else None)
+                    lanzar_movimiento_motor(
+                        m_id,
+                        throttle,
+                        duration,
+                        websocket if duration else None,
+                        m_msg_id,
+                        brake_immediate=is_brake,
+                    )
 
                 if not duration:
                     if msg_id:
                         await websocket.send_text(json.dumps({"msg_id": msg_id, "status": "done"}))
                     else:
                         m_nombres = ", ".join(MOTOR_CONFIG.get(i, {}).get("name", f"Motor {i}") for i in ids_a_controlar)
-                        th_desc = "apagado (coast)" if throttle is None else ("frenado" if throttle == 0 else f"{throttle*100:.0f}%")
+                        th_desc = (
+                            "apagado suave (coast)"
+                            if throttle is None
+                            else ("frenado inmediato (brake)" if is_brake else f"{throttle*100:.0f}% (rampa {SERVO_MOTION_CONFIG['max_motor_accel_pct_s']:.0f} %/s)")
+                        )
                         await websocket.send_text(f"{m_nombres}: {th_desc}")
 
             # ==========================================
@@ -789,18 +902,25 @@ async def api_motor(comando: dict):
 
     if id_motor not in motors:
         return {"error": f"ID motor inválido: {id_motor}. Opciones: 0 ('left'), 1 ('right')"}
+    action = str(comando.get("action", "")).lower()
+    is_brake = action in ("brake", "frenar")
     throttle = comando.get("throttle")
-    if throttle is not None:
+    if is_brake:
+        throttle = 0.0
+    elif throttle is not None:
         throttle = max(-1.0, min(1.0, float(throttle)))
-        cfg = MOTOR_CONFIG.get(id_motor, {})
-        if cfg.get("inverted", False):
-            throttle = -throttle
-    motors[id_motor].throttle = throttle
+    duration = comando.get("duration")
+    if duration is not None:
+        duration = float(duration)
+        if duration <= 0:
+            duration = None
+    lanzar_movimiento_motor(id_motor, throttle, duration, brake_immediate=is_brake)
     return {
         "status": "ok",
         "motor": id_motor,
         "name": MOTOR_CONFIG[id_motor]["name"],
         "throttle": throttle,
+        "max_motor_accel_pct_s": SERVO_MOTION_CONFIG["max_motor_accel_pct_s"],
     }
 
 @app.get("/api/servo_motion_config")
@@ -814,6 +934,7 @@ async def api_set_servo_motion_config(comando: dict):
         cfg = actualizar_config_movimiento(
             max_velocity=comando.get("max_angular_velocity_deg_s"),
             max_accel=comando.get("max_angular_accel_deg_s2"),
+            max_motor_accel=comando.get("max_motor_accel_pct_s"),
         )
         return {"status": "ok", **cfg}
     except Exception as exc:

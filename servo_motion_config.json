@@ -1,0 +1,5 @@
+{
+  "max_angular_velocity_deg_s": 90.0,
+  "max_angular_accel_deg_s2": 160.0,
+  "max_motor_accel_pct_s": 150.0
+}
