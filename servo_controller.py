@@ -2,6 +2,9 @@ import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 import json
+import math
+from pathlib import Path
+import time
 import board
 import asyncio
 from adafruit_motor import servo, motor
@@ -48,48 +51,203 @@ MOTOR_CONFIG = {
 }
 
 # =========================================================
-# CONTROL DE MOVIMIENTO SUAVE (SERVOS)
+# CONTROL DE MOVIMIENTO SUAVE (SERVOS — PERFIL TRAPEZOIDAL)
 # =========================================================
-def mapear_angulo(id_servo: int, angulo_solicitado: float) -> int:
+MOTION_CONFIG_PATH = Path(__file__).resolve().parent / "servo_motion_config.json"
+SERVO_UPDATE_DT = 0.02  # 50 Hz, sincronizado con la frecuencia PWM del PCA9685
+MIN_ANGULAR_VELOCITY_DEG_S = 5.0
+MAX_CONFIG_VELOCITY_DEG_S = 360.0
+MIN_CONFIG_ACCEL_DEG_S2 = 10.0
+MAX_CONFIG_ACCEL_DEG_S2 = 2000.0
+
+DEFAULT_SERVO_MOTION_CONFIG = {
+    "max_angular_velocity_deg_s": 90.0,   # Límite de velocidad angular (°/s)
+    "max_angular_accel_deg_s2": 180.0,    # Límite de aceleración/deceleración angular (°/s²)
+}
+
+
+def cargar_config_movimiento() -> dict:
+    cfg = dict(DEFAULT_SERVO_MOTION_CONFIG)
+    if MOTION_CONFIG_PATH.exists():
+        try:
+            loaded = json.loads(MOTION_CONFIG_PATH.read_text(encoding="utf-8"))
+            if "max_angular_velocity_deg_s" in loaded:
+                cfg["max_angular_velocity_deg_s"] = float(loaded["max_angular_velocity_deg_s"])
+            if "max_angular_accel_deg_s2" in loaded:
+                cfg["max_angular_accel_deg_s2"] = float(loaded["max_angular_accel_deg_s2"])
+        except Exception:
+            pass
+    cfg["max_angular_velocity_deg_s"] = max(
+        MIN_ANGULAR_VELOCITY_DEG_S,
+        min(MAX_CONFIG_VELOCITY_DEG_S, cfg["max_angular_velocity_deg_s"]),
+    )
+    cfg["max_angular_accel_deg_s2"] = max(
+        MIN_CONFIG_ACCEL_DEG_S2,
+        min(MAX_CONFIG_ACCEL_DEG_S2, cfg["max_angular_accel_deg_s2"]),
+    )
+    return cfg
+
+
+def guardar_config_movimiento(cfg: dict) -> None:
+    try:
+        MOTION_CONFIG_PATH.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+SERVO_MOTION_CONFIG = cargar_config_movimiento()
+
+
+def actualizar_config_movimiento(
+    max_velocity: float | None = None,
+    max_accel: float | None = None,
+) -> dict:
+    if max_velocity is not None:
+        v = float(max_velocity)
+        if not math.isfinite(v) or v <= 0:
+            raise ValueError("max_angular_velocity_deg_s debe ser un número positivo.")
+        SERVO_MOTION_CONFIG["max_angular_velocity_deg_s"] = round(
+            max(MIN_ANGULAR_VELOCITY_DEG_S, min(MAX_CONFIG_VELOCITY_DEG_S, v)), 2
+        )
+    if max_accel is not None:
+        a = float(max_accel)
+        if not math.isfinite(a) or a <= 0:
+            raise ValueError("max_angular_accel_deg_s2 debe ser un número positivo.")
+        SERVO_MOTION_CONFIG["max_angular_accel_deg_s2"] = round(
+            max(MIN_CONFIG_ACCEL_DEG_S2, min(MAX_CONFIG_ACCEL_DEG_S2, a)), 2
+        )
+    guardar_config_movimiento(SERVO_MOTION_CONFIG)
+    return dict(SERVO_MOTION_CONFIG)
+
+
+def mapear_angulo(id_servo: int, angulo_solicitado: float) -> float:
     """Mapea linealmente un ángulo de entrada (0-180º) al rango físico [min_angle, max_angle] del servo."""
     config = SERVO_CONFIG.get(id_servo, DEFAULT_CONFIG)
-    min_a = config["min_angle"]
-    max_a = config["max_angle"]
-    angulo_efectivo = (180 - angulo_solicitado) if config["inverted"] else angulo_solicitado
+    min_a = float(config["min_angle"])
+    max_a = float(config["max_angle"])
+    angulo_efectivo = (180.0 - float(angulo_solicitado)) if config["inverted"] else float(angulo_solicitado)
     angulo_mapeado = min_a + (angulo_efectivo / 180.0) * (max_a - min_a)
-    return round(max(min_a, min(max_a, angulo_mapeado)))
+    return max(min_a, min(max_a, angulo_mapeado))
 
-# Asumimos que al arrancar, los servos están en el punto medio (entrada lógica 90º)
-posicion_actual = {i: mapear_angulo(i, 90) for i in servos.keys()} 
-tareas_activas = {} # Guarda los movimientos en curso de servos para poder cancelarlos
 
-async def mover_suavemente(id_servo, angulo_destino, delay, websocket, msg_id):
-    origen = posicion_actual[id_servo]
-    
-    if origen == angulo_destino:
-        # Si ya estaba en la posición, avisamos a Scratch inmediatamente
+# Asumimos que al arrancar, los servos están en el punto medio (entrada lógica 90º) y en reposo
+posicion_actual: dict[int, float] = {i: mapear_angulo(i, 90.0) for i in servos.keys()}
+velocidad_actual: dict[int, float] = {i: 0.0 for i in servos.keys()}
+tareas_activas = {}  # Guarda los movimientos en curso de servos para poder cancelarlos
+
+
+def _step_trapezoidal(
+    pos: float,
+    vel: float,
+    target: float,
+    dt: float,
+    v_max: float,
+    a_max: float,
+) -> tuple[float, float, bool]:
+    """Avanza un paso de control con límite de velocidad angular (v_max) y aceleración (a_max)."""
+    error = target - pos
+    dist = abs(error)
+
+    # Si ya estamos prácticamente en destino y casi detenidos, ajustamos con precisión y paramos
+    max_dv = a_max * dt
+    if dist <= 0.05 and abs(vel) <= max_dv:
+        return target, 0.0, True
+
+    direction = 1.0 if error >= 0.0 else -1.0
+    # Velocidad máxima que permite frenar hasta 0 exactamente en el destino sin sobrepasarlo
+    v_brake = math.sqrt(2.0 * a_max * dist)
+    v_desired = direction * min(v_max, v_brake)
+
+    dv = max(-max_dv, min(max_dv, v_desired - vel))
+    new_vel = vel + dv
+    # Integración trapezoidal de posición para máxima suavidad
+    new_pos = pos + 0.5 * (vel + new_vel) * dt
+
+    # Evitar micro-oscilaciones alrededor del destino cuando ya está frenando dentro del límite de aceleración
+    new_error = target - new_pos
+    if (error * new_error <= 0.0) and abs(vel) <= max_dv:
+        return target, 0.0, True
+
+    return new_pos, new_vel, False
+
+
+async def mover_suavemente(
+    id_servo: int,
+    angulo_destino: float,
+    speed_pct: int,
+    websocket: WebSocket | None = None,
+    msg_id: str | None = None,
+) -> None:
+    """Mueve el servo hacia angulo_destino respetando siempre v_max y a_max (perfil trapezoidal)."""
+    config = SERVO_CONFIG.get(id_servo, DEFAULT_CONFIG)
+    min_a = float(config["min_angle"])
+    max_a = float(config["max_angle"])
+    target = max(min_a, min(max_a, float(angulo_destino)))
+    speed_factor = max(0.01, min(1.0, float(speed_pct) / 100.0))
+
+    if abs(posicion_actual[id_servo] - target) <= 0.05 and abs(velocidad_actual[id_servo]) <= 0.5:
+        posicion_actual[id_servo] = target
+        velocidad_actual[id_servo] = 0.0
+        servos[id_servo].angle = target
         if msg_id and websocket:
             await websocket.send_text(json.dumps({"msg_id": msg_id, "status": "done"}))
         return
 
-    paso = 1 if angulo_destino > origen else -1
-    
+    t_prev = time.monotonic()
     try:
-        for angulo in range(origen, angulo_destino + paso, paso):
-            servos[id_servo].angle = angulo
-            posicion_actual[id_servo] = angulo
-            
-            if delay > 0:
-                await asyncio.sleep(delay) 
-                
-        # Movimiento completado con éxito, avisamos a Scratch
+        while True:
+            await asyncio.sleep(SERVO_UPDATE_DT)
+            now = time.monotonic()
+            dt = max(0.005, min(0.05, now - t_prev))
+            t_prev = now
+
+            # Leer límites en vivo para que los cambios desde la UI surtan efecto inmediatamente
+            v_limit = float(SERVO_MOTION_CONFIG["max_angular_velocity_deg_s"])
+            a_limit = float(SERVO_MOTION_CONFIG["max_angular_accel_deg_s2"])
+            v_max = max(MIN_ANGULAR_VELOCITY_DEG_S, min(v_limit, v_limit * speed_factor))
+
+            new_pos, new_vel, arrived = _step_trapezoidal(
+                posicion_actual[id_servo],
+                velocidad_actual[id_servo],
+                target,
+                dt,
+                v_max,
+                a_limit,
+            )
+            new_pos = max(min_a, min(max_a, new_pos))
+            servos[id_servo].angle = new_pos
+            posicion_actual[id_servo] = new_pos
+            velocidad_actual[id_servo] = new_vel
+
+            if arrived:
+                break
+
         if msg_id and websocket:
             await websocket.send_text(json.dumps({"msg_id": msg_id, "status": "done"}))
-            
+
     except asyncio.CancelledError:
-        # Si Scratch envía otra orden a la mitad, liberamos el bloque antiguo
+        # Conservamos posicion_actual y velocidad_actual para que el siguiente movimiento
+        # continúe acelerando/decelerando suavemente desde el estado actual sin tirones.
         if msg_id and websocket:
             await websocket.send_text(json.dumps({"msg_id": msg_id, "status": "cancelled"}))
+        raise
+
+
+def lanzar_movimiento_servo(
+    id_servo: int,
+    angulo_real: float,
+    speed_pct: int = 100,
+    websocket: WebSocket | None = None,
+    msg_id: str | None = None,
+) -> asyncio.Task:
+    old_task = tareas_activas.pop(id_servo, None)
+    if old_task is not None and not old_task.done():
+        old_task.cancel()
+    task = asyncio.create_task(
+        mover_suavemente(id_servo, angulo_real, speed_pct, websocket, msg_id)
+    )
+    tareas_activas[id_servo] = task
+    return task
 
 # =========================================================
 # CONTROL DE MOTORES DC
@@ -187,7 +345,34 @@ html = """
                     <label>Velocidad (1-100%):</label>
                     <input type="number" id="servoSpeed" min="1" max="100" value="100"/>
                 </div>
-                <button type="submit" class="btn-primary">Enviar al Servo</button>
+                <div class="btn-group">
+                    <button type="submit" class="btn-primary">Enviar al Servo</button>
+                    <button type="button" class="btn-action" onclick="probarBarridoServo()">🔄 Probar barrido (0º ↔ 180º)</button>
+                </div>
+            </form>
+        </div>
+
+        <!-- SECCIÓN PARÁMETROS DE SUAVIDAD DE SERVOS -->
+        <div class="card">
+            <h2>⚙️ Parámetros de Movimiento Suave (Servos)</h2>
+            <form onsubmit="guardarParametrosMovimiento(event)">
+                <div class="row">
+                    <label>Velocidad máx. (º/s):</label>
+                    <input type="range" id="maxVelSlider" min="10" max="240" step="5" value="90" oninput="syncMotionInput('maxVel', this.value)"/>
+                    <input type="number" id="maxVelInput" min="5" max="360" step="5" value="90" oninput="syncMotionSlider('maxVel', this.value)"/>
+                    <span class="badge">º/s</span>
+                </div>
+                <div class="row">
+                    <label>Aceleración máx. (º/s²):</label>
+                    <input type="range" id="maxAccelSlider" min="20" max="1000" step="10" value="180" oninput="syncMotionInput('maxAccel', this.value)"/>
+                    <input type="number" id="maxAccelInput" min="10" max="2000" step="10" value="180" oninput="syncMotionSlider('maxAccel', this.value)"/>
+                    <span class="badge">º/s²</span>
+                </div>
+                <div class="btn-group">
+                    <button type="submit" class="btn-primary">Aplicar y Guardar Límites</button>
+                    <button type="button" class="btn-action" onclick="restaurarParametrosMovimiento()">Restaurar (90 º/s, 180 º/s²)</button>
+                    <span id="motionConfigStatus" style="align-self:center; font-size:13px; color:#2e7d32; font-weight:600;"></span>
+                </div>
             </form>
         </div>
 
@@ -271,6 +456,81 @@ html = """
                 ws.send(JSON.stringify(comando));
             }
 
+            var barridoHaciaMax = true;
+            function probarBarridoServo() {
+                var inputId = parseInt(document.getElementById("servoId").value);
+                var inputSpeed = parseInt(document.getElementById("servoSpeed").value || 100);
+                var destino = barridoHaciaMax ? 180 : 0;
+                barridoHaciaMax = !barridoHaciaMax;
+                document.getElementById("servoAngle").value = destino;
+                ws.send(JSON.stringify({ "servo": inputId, "angle": destino, "speed": inputSpeed }));
+            }
+
+            function syncMotionInput(prefix, val) {
+                document.getElementById(prefix + "Input").value = val;
+            }
+
+            function syncMotionSlider(prefix, val) {
+                document.getElementById(prefix + "Slider").value = val;
+            }
+
+            async function cargarParametrosMovimiento() {
+                try {
+                    const res = await fetch("/api/servo_motion_config");
+                    const cfg = await res.json();
+                    if (cfg.max_angular_velocity_deg_s !== undefined) {
+                        document.getElementById("maxVelSlider").value = cfg.max_angular_velocity_deg_s;
+                        document.getElementById("maxVelInput").value = cfg.max_angular_velocity_deg_s;
+                    }
+                    if (cfg.max_angular_accel_deg_s2 !== undefined) {
+                        document.getElementById("maxAccelSlider").value = cfg.max_angular_accel_deg_s2;
+                        document.getElementById("maxAccelInput").value = cfg.max_angular_accel_deg_s2;
+                    }
+                } catch (e) {}
+            }
+
+            async function guardarParametrosMovimiento(event) {
+                if (event) event.preventDefault();
+                var maxVel = parseFloat(document.getElementById("maxVelInput").value);
+                var maxAccel = parseFloat(document.getElementById("maxAccelInput").value);
+                var statusEl = document.getElementById("motionConfigStatus");
+                try {
+                    const res = await fetch("/api/servo_motion_config", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                            max_angular_velocity_deg_s: maxVel,
+                            max_angular_accel_deg_s2: maxAccel
+                        })
+                    });
+                    const data = await res.json();
+                    if (data.error) {
+                        statusEl.style.color = "#c5221f";
+                        statusEl.textContent = "Error: " + data.error;
+                    } else {
+                        document.getElementById("maxVelSlider").value = data.max_angular_velocity_deg_s;
+                        document.getElementById("maxVelInput").value = data.max_angular_velocity_deg_s;
+                        document.getElementById("maxAccelSlider").value = data.max_angular_accel_deg_s2;
+                        document.getElementById("maxAccelInput").value = data.max_angular_accel_deg_s2;
+                        statusEl.style.color = "#2e7d32";
+                        statusEl.textContent = "Guardado: " + data.max_angular_velocity_deg_s + " º/s, " + data.max_angular_accel_deg_s2 + " º/s²";
+                    }
+                } catch (e) {
+                    statusEl.style.color = "#c5221f";
+                    statusEl.textContent = "Error de conexión";
+                }
+            }
+
+            function restaurarParametrosMovimiento() {
+                document.getElementById("maxVelSlider").value = 90;
+                document.getElementById("maxVelInput").value = 90;
+                document.getElementById("maxAccelSlider").value = 180;
+                document.getElementById("maxAccelInput").value = 180;
+                guardarParametrosMovimiento();
+            }
+
+            cargarParametrosMovimiento();
+
             // Compatibilidad hacia atrás con el formulario original
             function enviarComando(event) {
                 enviarComandoServo(event);
@@ -350,6 +610,22 @@ async def websocket_endpoint(websocket: WebSocket):
                 await websocket.send_text("Todos los motores detenidos.")
                 if msg_id:
                     await websocket.send_text(json.dumps({"msg_id": msg_id, "status": "done"}))
+
+            # ==========================================
+            # 1B. ACTUALIZAR PARÁMETROS DE MOVIMIENTO SUAVE
+            # ==========================================
+            elif comando.get("action") == "set_servo_motion_config":
+                cfg = actualizar_config_movimiento(
+                    max_velocity=comando.get("max_angular_velocity_deg_s"),
+                    max_accel=comando.get("max_angular_accel_deg_s2"),
+                )
+                if msg_id:
+                    await websocket.send_text(json.dumps({"msg_id": msg_id, "status": "done", **cfg}))
+                else:
+                    await websocket.send_text(
+                        f"Límites actualizados: {cfg['max_angular_velocity_deg_s']} º/s, "
+                        f"{cfg['max_angular_accel_deg_s2']} º/s²"
+                    )
 
             # ==========================================
             # 2. COMANDO PARA MOTORES DC
@@ -470,21 +746,20 @@ async def websocket_endpoint(websocket: WebSocket):
                     raise ValueError("Ángulo fuera de límites (0-180).")
 
                 velocidad = max(1, min(100, velocidad))
-                delay_calculado = 0.05 * ((100 - velocidad) / 100.0)
                 config = SERVO_CONFIG.get(id_servo, DEFAULT_CONFIG)
-                
                 angulo_real = mapear_angulo(id_servo, angulo_solicitado)
 
-                if id_servo in tareas_activas and not tareas_activas[id_servo].done():
-                    tareas_activas[id_servo].cancel()
-                
-                tareas_activas[id_servo] = asyncio.create_task(
-                    mover_suavemente(id_servo, angulo_real, delay_calculado, websocket, msg_id)
-                )
+                lanzar_movimiento_servo(id_servo, angulo_real, velocidad, websocket, msg_id)
                 if not msg_id:
                     s_nombre = config.get("name", f"Servo {id_servo}")
+                    v_eff = max(
+                        MIN_ANGULAR_VELOCITY_DEG_S,
+                        SERVO_MOTION_CONFIG["max_angular_velocity_deg_s"] * (velocidad / 100.0),
+                    )
                     await websocket.send_text(
-                        f"{s_nombre} (Canal {id_servo}): moviendo a {angulo_solicitado}º (real: {angulo_real}º)"
+                        f"{s_nombre} (Canal {id_servo}): moviendo a {angulo_solicitado}º "
+                        f"(real: {angulo_real:.1f}º, máx {v_eff:.0f} º/s, "
+                        f"acel {SERVO_MOTION_CONFIG['max_angular_accel_deg_s2']:.0f} º/s²)"
                     )
 
             else:
@@ -528,6 +803,23 @@ async def api_motor(comando: dict):
         "throttle": throttle,
     }
 
+@app.get("/api/servo_motion_config")
+async def api_get_servo_motion_config():
+    return dict(SERVO_MOTION_CONFIG)
+
+
+@app.post("/api/servo_motion_config")
+async def api_set_servo_motion_config(comando: dict):
+    try:
+        cfg = actualizar_config_movimiento(
+            max_velocity=comando.get("max_angular_velocity_deg_s"),
+            max_accel=comando.get("max_angular_accel_deg_s2"),
+        )
+        return {"status": "ok", **cfg}
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
 @app.post("/api/servo")
 async def api_servo(comando: dict):
     id_servo = comando.get("servo", 0)
@@ -536,21 +828,25 @@ async def api_servo(comando: dict):
     requested_angle = int(comando.get("angle", 90))
     if requested_angle < 0 or requested_angle > 180:
         return {"error": "Ángulo fuera de límites (0-180)."}
+    speed_pct = max(1, min(100, int(comando.get("speed", 100))))
     physical_angle = mapear_angulo(id_servo, requested_angle)
-    servos[id_servo].angle = physical_angle
-    posicion_actual[id_servo] = physical_angle
+    lanzar_movimiento_servo(id_servo, physical_angle, speed_pct)
     return {
         "status": "ok",
         "servo": id_servo,
         "name": SERVO_CONFIG.get(id_servo, {}).get("name", f"Servo {id_servo}"),
         "requested_angle": requested_angle,
-        "angle": physical_angle,
+        "angle": round(physical_angle, 2),
+        "speed": speed_pct,
+        **SERVO_MOTION_CONFIG,
     }
 
 @app.get("/api/status")
 async def api_status():
     return {
-        "servos": {i: posicion_actual.get(i) for i in servos.keys()},
+        "servos": {i: round(posicion_actual.get(i, 0.0), 2) for i in servos.keys()},
+        "servo_velocities": {i: round(velocidad_actual.get(i, 0.0), 2) for i in servos.keys()},
+        "servo_motion_config": dict(SERVO_MOTION_CONFIG),
         "servo_names": {i: SERVO_CONFIG[i]["name"] for i in SERVO_CONFIG.keys()},
         "motors": {i: motors[i].throttle for i in motors.keys()},
         "motor_names": {i: MOTOR_CONFIG[i]["name"] for i in motors.keys()},
